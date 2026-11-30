@@ -9,8 +9,8 @@ using System.Text;
 [assembly: AssemblyDescription("War Thunder x Steam 启动修复助手 / Launcher fix for Steam")]
 [assembly: AssemblyProduct("WT-SteamFix")]
 [assembly: AssemblyCompany("")]
-[assembly: AssemblyVersion("3.3.0.0")]
-[assembly: AssemblyFileVersion("3.3.0.0")]
+[assembly: AssemblyVersion("3.3.1.0")]
+[assembly: AssemblyFileVersion("3.3.1.0")]
 [assembly: AssemblyInformationalVersion("测试中 Beta")]
 
 static class Program

@@ -716,63 +716,190 @@ function Get-SteamCmd {
     return $exe
 }
 
-function Initialize-SteamCmd {
-    param([string]$SteamCmdExe)
-    $marker = Join-Path (Split-Path $SteamCmdExe -Parent) '.initialized'
-    if (Test-Path -LiteralPath $marker) { return $true }
+# ------------------------------------------------------------
+#  跑 steamcmd：带超时、带进度，避免"卡死"
+# ------------------------------------------------------------
+function Stop-LeftoverSteamCmd {
+    $procs = @(Get-Process -Name 'steamcmd' -ErrorAction SilentlyContinue)
+    if ($procs.Count -eq 0) { return }
+    foreach ($p in $procs) {
+        try { & taskkill.exe /PID $p.Id /T /F 2>&1 | Out-Null } catch { }
+        try { if (-not $p.HasExited) { $p.Kill() } } catch { }
+    }
+    Start-Sleep -Milliseconds 400
+}
 
-    Write-Step '首次运行，steamcmd 正在自我更新（约 1 分钟，网络慢时会久一点）...'
-    $p = $null
+# 完整版的 steamcmd 会带 steamclient64.dll + bin 目录；只有 steamcmd.exe（约 1.6 MB）说明还没自更新
+function Test-SteamCmdReady {
+    param([string]$SteamCmdExe)
+    if (-not (Test-Path -LiteralPath $SteamCmdExe)) { return $false }
+    $f = Get-Item -LiteralPath $SteamCmdExe -ErrorAction SilentlyContinue
+    if (-not $f) { return $false }
+    if ($f.Length -lt 2000000) { return $false }
+    $dir = Split-Path $SteamCmdExe -Parent
+    if (-not (Test-Path -LiteralPath (Join-Path $dir 'steamclient64.dll'))) { return $false }
+    if (-not (Test-Path -LiteralPath (Join-Path $dir 'bin'))) { return $false }
+    return $true
+}
+
+function Get-SteamCmdLastLine {
+    param([string]$Path)
     try {
-        $p = Start-Process -FilePath $SteamCmdExe -ArgumentList '+quit' -PassThru -WindowStyle Hidden
-        if (-not $p.WaitForExit(240000)) {
-            try { $p.Kill() } catch { }
-            Write-Warn 'steamcmd 自更新超时，先跳过（后面的查询可能仍然可用）'
-            return $false
-        }
+        if (-not (Test-Path -LiteralPath $Path)) { return '' }
+        $lines = @(Get-Content -LiteralPath $Path -Tail 8 -Encoding UTF8 -ErrorAction Stop |
+            Where-Object { $_.Trim().Length -gt 0 })
+        if ($lines.Count -eq 0) { return '' }
+        $last = $lines[$lines.Count - 1].Trim()
+        if ($last.Length -gt 46) { $last = $last.Substring(0, 46) + '…' }
+        return $last
+    } catch { return '' }
+}
+
+function Invoke-SteamCmdRun {
+    param(
+        [string]$SteamCmdExe,
+        [string[]]$Arguments,
+        [int]$TimeoutSec = 180,
+        [string]$Tag = 'run'
+    )
+
+    # 上一次超时可能留下还在跑的 steamcmd，它会和新的抢同一份文件
+    Stop-LeftoverSteamCmd
+    New-Item -ItemType Directory -Force -Path $script:WorkDir | Out-Null
+
+    $outFile = Join-Path $script:WorkDir ("steamcmd_{0}.txt" -f $Tag)
+    $errFile = Join-Path $script:WorkDir ("steamcmd_{0}.err" -f $Tag)
+    Remove-Item -LiteralPath $outFile -Force -ErrorAction SilentlyContinue
+    Remove-Item -LiteralPath $errFile -Force -ErrorAction SilentlyContinue
+
+    $result = [pscustomobject]@{ Ok = $false; TimedOut = $false; OutFile = $outFile; Seconds = 0; Error = '' }
+
+    try {
+        # 用 Start-Process + 重定向，而不是 & 调用：
+        # steamcmd 自更新后会重新拉起自己，& 会一直等管道关闭，看起来就是卡死
+        $p = Start-Process -FilePath $SteamCmdExe -ArgumentList $Arguments -PassThru -WindowStyle Hidden `
+            -RedirectStandardOutput $outFile -RedirectStandardError $errFile
     } catch {
-        Write-Warn ("steamcmd 初始化失败：{0}" -f $_.Exception.Message)
-        return $false
+        $result.Error = $_.Exception.Message
+        return $result
     }
 
-    Set-Content -LiteralPath $marker -Value (Get-Date -Format 's') -Encoding ASCII
-    Write-Ok 'steamcmd 初始化完成'
-    return $true
+    $sw = [Diagnostics.Stopwatch]::StartNew()
+    $nextBeat = 8
+    while ($true) {
+        if ($p.HasExited) { break }
+        if ($sw.Elapsed.TotalSeconds -ge $TimeoutSec) { $result.TimedOut = $true; break }
+        Start-Sleep -Milliseconds 500
+        $sec = [int]$sw.Elapsed.TotalSeconds
+        if ($sec -ge $nextBeat) {
+            $nextBeat = $sec + 8
+            $tip = Get-SteamCmdLastLine -Path $outFile
+            if ($tip) { Write-Info ("…已等待 {0} 秒，当前状态：{1}" -f $sec, $tip) }
+            else { Write-Info ("…已等待 {0} 秒" -f $sec) }
+        }
+    }
+    $sw.Stop()
+    $result.Seconds = [int]$sw.Elapsed.TotalSeconds
+
+    if ($result.TimedOut) {
+        Stop-LeftoverSteamCmd
+        return $result
+    }
+
+    $result.Ok = $true
+    Start-Sleep -Milliseconds 600
+    return $result
+}
+
+function Initialize-SteamCmd {
+    param([string]$SteamCmdExe)
+    $dir = Split-Path $SteamCmdExe -Parent
+    $marker = Join-Path $dir '.initialized'
+
+    # 已经是完整版（可能上次超时了但其实更新成功了），补个标记直接过
+    if (Test-SteamCmdReady -SteamCmdExe $SteamCmdExe) {
+        if (-not (Test-Path -LiteralPath $marker)) {
+            Set-Content -LiteralPath $marker -Value (Get-Date -Format 's') -Encoding ASCII
+        }
+        return $true
+    }
+
+    Write-Step '首次运行需要 steamcmd 下载自己的组件（约 40 MB）'
+    Write-Info '这一步可能要 1 到 5 分钟，取决于你的网速。期间会不断显示进度，不是卡死'
+    Write-Info '如果实在不动，可以直接关掉窗口重来一次，已下载的部分不会白费'
+
+    $r = Invoke-SteamCmdRun -SteamCmdExe $SteamCmdExe -Arguments @('+quit') -TimeoutSec 600 -Tag 'init'
+
+    if (Test-SteamCmdReady -SteamCmdExe $SteamCmdExe) {
+        Set-Content -LiteralPath $marker -Value (Get-Date -Format 's') -Encoding ASCII
+        Write-Ok 'steamcmd 初始化完成'
+        return $true
+    }
+
+    if ($r.TimedOut) {
+        Write-Warn ("steamcmd 自更新超过 600 秒仍未完成，已停止（用了 {0} 秒）" -f $r.Seconds)
+    } else {
+        Write-Warn ("steamcmd 自更新没有完成：{0}" -f $(if ($r.Error) { $r.Error } else { '进程提前退出' }))
+    }
+    Write-Info '不影响后面的操作，工具会尝试直接查询；如果查不到会改用本机记录里的版本信息'
+    return $false
 }
 
 function Get-AppInfo {
     param([string]$SteamCmdExe)
 
-    $outFile = Join-Path $script:WorkDir ("appinfo_{0}.txt" -f $script:AppId)
-    New-Item -ItemType Directory -Force -Path $script:WorkDir | Out-Null
-    Write-Step '正在向 Steam 查询游戏的最新版本信息…'
-    & $SteamCmdExe +login anonymous +app_info_update 1 +app_info_print $script:AppId +quit *> $outFile
-    $text = Get-Content -LiteralPath $outFile -Raw -ErrorAction SilentlyContinue
-    if ([string]::IsNullOrWhiteSpace($text)) { throw 'Steam 没有返回数据，请检查网络' }
+    # 刚自更新完的那一次，steamcmd 有时只输出下载进度、不给 appinfo，所以最多试两次
+    for ($attempt = 1; $attempt -le 2; $attempt++) {
+        if ($attempt -eq 1) { Write-Step '正在向 Steam 查询游戏的最新版本信息…' }
+        else { Write-Step '第一次没拿到清单，正在重试…' }
 
-    $buildId = $null
-    $m = [regex]::Match($text, '"branches"[\s\S]*?"public"\s*\{\s*"buildid"\s*"(\d+)"')
-    if ($m.Success) { $buildId = $m.Groups[1].Value }
-    if (-not $buildId) { throw '解析 appinfo 失败：找不到 public buildid' }
+        $r = Invoke-SteamCmdRun -SteamCmdExe $SteamCmdExe `
+            -Arguments @('+login', 'anonymous', '+app_info_update', '1', '+app_info_print', $script:AppId, '+quit') `
+            -TimeoutSec 180 -Tag 'appinfo'
 
-    # 只挑 Windows / 公共 depot
-    $depots = @()
-    foreach ($dm in [regex]::Matches($text, '(?s)\n\t\t"(\d{4,})"\s*\n\t\t\{([\s\S]*?)\n\t\t\}')) {
-        $id = $dm.Groups[1].Value
-        $body = $dm.Groups[2].Value
-        if ($body -match '"depotfromapp"') { continue }
-        if ($body -match '"dlcappid"') { continue }
-        if ($body -match '"oslist"\s+"([^"]+)"') {
-            if ($matches[1] -notmatch 'windows') { continue }
+        if ($r.TimedOut) {
+            Write-Warn ("查询超过 180 秒没有结果，已中止这次查询（{0}/2）" -f $attempt)
+            continue
         }
-        $mm = [regex]::Match($body, '"manifests"\s*\{\s*"public"\s*\{\s*"gid"\s*"(\d+)"\s*"size"\s*"(\d+)"')
-        if ($mm.Success) {
-            $depots += [pscustomobject]@{ Id = $id; Gid = $mm.Groups[1].Value; Size = $mm.Groups[2].Value }
+
+        $text = Get-Content -LiteralPath $r.OutFile -Raw -Encoding UTF8 -ErrorAction SilentlyContinue
+        if ([string]::IsNullOrWhiteSpace($text)) {
+            Write-Warn ("Steam 没有返回数据（{0}/2）" -f $attempt)
+            continue
         }
+
+        $buildId = $null
+        $m = [regex]::Match($text, '"branches"[\s\S]*?"public"\s*\{\s*"buildid"\s*"(\d+)"')
+        if ($m.Success) { $buildId = $m.Groups[1].Value }
+        if (-not $buildId) {
+            Write-Warn ("返回内容里没有 public buildid（{0}/2）" -f $attempt)
+            continue
+        }
+
+        # 只挑 Windows / 公共 depot
+        $depots = @()
+        foreach ($dm in [regex]::Matches($text, '(?s)\n\t\t"(\d{4,})"\s*\n\t\t\{([\s\S]*?)\n\t\t\}')) {
+            $id = $dm.Groups[1].Value
+            $body = $dm.Groups[2].Value
+            if ($body -match '"depotfromapp"') { continue }
+            if ($body -match '"dlcappid"') { continue }
+            if ($body -match '"oslist"\s+"([^"]+)"') {
+                if ($matches[1] -notmatch 'windows') { continue }
+            }
+            $mm = [regex]::Match($body, '"manifests"\s*\{\s*"public"\s*\{\s*"gid"\s*"(\d+)"\s*"size"\s*"(\d+)"')
+            if ($mm.Success) {
+                $depots += [pscustomobject]@{ Id = $id; Gid = $mm.Groups[1].Value; Size = $mm.Groups[2].Value }
+            }
+        }
+        if ($depots.Count -eq 0) {
+            Write-Warn ("返回内容里没有解析到 Windows depot（{0}/2）" -f $attempt)
+            continue
+        }
+
+        return [pscustomobject]@{ BuildId = $buildId; Depots = $depots }
     }
-    if ($depots.Count -eq 0) { throw 'appinfo 中没有解析到任何 Windows depot' }
 
-    return [pscustomobject]@{ BuildId = $buildId; Depots = $depots }
+    throw '拿不到 Steam 的版本信息（查询超时或返回内容不完整）'
 }
 
 # 连不上 Steam 时的兜底：Steam 准备更新时会把目标 gid 写进 acf 的 StagedDepots
