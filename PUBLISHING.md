@@ -150,7 +150,14 @@ https://github.com/JerkBunny/WT-SteamFix/releases
 点 `WT-SteamFix.exe` 下载，文件大小应该在 **840 KB 左右**。
 如果下下来是 0 字节或者是个 HTML，说明附件没传成功。
 
-> ⚠️ CI 编出来的 exe（842 KB）比你本地编的（986 KB）小一些，
+> ⚠️ **分享链接别用 `/releases/latest`**
+> 仓库目前只有 beta（prerelease）时，`/releases/latest/download/WT-SteamFix.exe`
+> 会返回 **404**，因为 GitHub 的 latest 只认正式版。
+> 分享就发 Releases 页面 <https://github.com/JerkBunny/WT-SteamFix/releases>，
+> 或者具体版本的直链 `/releases/download/v3.3.1-beta.1/WT-SteamFix.exe`。
+> 等哪天发了不带 beta/rc 的正式版，`/releases/latest` 才会开始生效。
+
+> ⚠️ CI 编出来的 exe（~850 KB）比你本地编的（~990 KB）小一些，
 > 这是正常的——CI 环境没有本机那个图标文件，编出来不带图标。
 
 ---
